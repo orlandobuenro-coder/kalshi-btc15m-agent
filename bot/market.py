@@ -71,21 +71,22 @@ def get_orderbook(client, ticker):
     return client.get(f"/markets/{ticker}/orderbook")
 
 
+
 def snapshot(market, orderbook):
     return {
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "series_ticker": SERIES_TICKER,
         "market_ticker": market.get("ticker"),
-        "title": market.get("title"),
         "status": market.get("status"),
         "open_time": market.get("open_time"),
         "close_time": market.get("close_time"),
-        "expiration_time": market.get("expiration_time"),
-        "yes_bid": market.get("yes_bid"),
-        "yes_ask": market.get("yes_ask"),
-        "no_bid": market.get("no_bid"),
-        "no_ask": market.get("no_ask"),
-        "last_price": market.get("last_price"),
-        "volume": market.get("volume"),
+        "yes_bid_dollars": market.get("yes_bid_dollars"),
+        "yes_ask_dollars": market.get("yes_ask_dollars"),
+        "no_bid_dollars": market.get("no_bid_dollars"),
+        "no_ask_dollars": market.get("no_ask_dollars"),
+        "last_price_dollars": market.get("last_price_dollars"),
+        "volume_fp": market.get("volume_fp"),
+        "raw_market": market,
         "orderbook": orderbook,
     }
+
