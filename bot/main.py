@@ -21,7 +21,7 @@ def main():
     else:
         print("No API credentials configured; using public market data only.")
 
-    out = Path("data/observations.jsonl")
+    out = Path("/data/observations.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
 
     while True:
