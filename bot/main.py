@@ -10,6 +10,75 @@ from .client import KalshiDemoClient
 from .market import discover_open_btc15m, get_orderbook, snapshot
 
 
+
+import sqlite3
+import math
+from .market import parse_time
+
+def levels(book, side):
+    opposite = 'no' if side == 'yes' else 'yes'
+    for key in ('orderbook_fp','orderbook'):
+        data=book.get(key) or {}
+        raw=data.get(opposite+'_dollars')
+        scale=1
+        if raw is None:
+            raw=data.get(opposite)
+            scale=100
+        if raw is not None:
+            return sorted((1-float(p)/scale,float(q)) for p,q in raw if 0<float(p)/scale<1 and float(q)>0)
+    return []
+
+def paper_cycle(db, client, market, book):
+    now=datetime.now(timezone.utc)
+    # Only official finalized outcomes; unresolved positions remain pending.
+    pending=db.execute("select distinct ticker from paper_v1 where result is null and close_ts<=? limit 20",(now.timestamp(),)).fetchall()
+    for (ticker,) in pending:
+        try:
+            m=client.get('/markets/'+ticker).get('market',{})
+            result=m.get('result')
+            if m.get('status') in ('finalized','settled') and result in ('yes','no'):
+                with db:
+                    db.execute("update paper_v1 set result=?, pnl=case when side=? then qty else 0 end-cost-fee where ticker=? and result is null",(result,result,ticker))
+        except httpx.HTTPError as e:
+            print(json.dumps({'event':'settlement_retry','ticker':ticker,'error':type(e).__name__}),flush=True)
+    if market:
+        ticker=market['ticker']; close=parse_time(market.get('close_time'))
+        remaining=(close-now).total_seconds() if close else -1
+        yes,no=levels(book,'yes'),levels(book,'no')
+        if yes and no and yes[0][0]+no[0][0]>=1 and 60<remaining<=900:
+            # Fixed benchmark hypotheses, not fitted to outcomes.
+            mid=(yes[0][0]+1-no[0][0])/2
+            candidates=[]
+            for window in (120,300,600,900):
+                if remaining>window: continue
+                for threshold in (.55,.65,.75):
+                    if mid>=threshold or mid<=1-threshold:
+                        favorite='yes' if mid>=threshold else 'no'
+                        candidates.extend([(f'favorite_{window}_{threshold}',favorite),(f'contrarian_{window}_{threshold}','no' if favorite=='yes' else 'yes')])
+                candidates.extend([(f'always_yes_{window}','yes'),(f'always_no_{window}','no')])
+            candidates=[(name,side) for name,side in candidates if not db.execute('select 1 from paper_v1 where ticker=? and strategy=?',(ticker,name)).fetchone()]
+            if candidates:
+                time.sleep(5)
+                fresh=client.get('/markets/'+ticker).get('market',{})
+                fresh_book=get_orderbook(client,ticker)
+                if fresh.get('status') in ('active','open') and datetime.now(timezone.utc)<close:
+                    with db:
+                        for name,side in candidates:
+                            for scenario,slip,depth in [('base',0,.25),('moderate',.01,.10),('stress',.03,.05)]:
+                                qty=0; cost=0.; fee=0.
+                                for price,available in levels(fresh_book,side):
+                                    px=price+slip
+                                    if px>=1: continue
+                                    take=min(1-qty,math.floor(available*depth))
+                                    if take<=0: continue
+                                    qty+=take; cost+=take*px
+                                    fee+=math.ceil(.07*take*px*(1-px)*100)/100
+                                    if qty>=1: break
+                                db.execute('insert or ignore into paper_v1 values (?,?,?,?,?,?,?,?,?,?,?,?)',(ticker,name,scenario,side,qty,cost,fee,close.timestamp(),time.time(),None,None,mid))
+    report=db.execute("select scenario,count(*),sum(case when qty>0 then 1 else 0 end),sum(case when result is not null and qty>0 then 1 else 0 end),sum(pnl),sum(case when result is null then cost+fee else 0 end) from paper_v1 group by scenario").fetchall()
+    print(json.dumps({'event':'kalshi_paper_summary','mode':'demo_local_only','scenarios':[dict(zip(('scenario','attempts','fills','settled_fills','realized_pnl','pending_cost'),r)) for r in report]}),flush=True)
+
+
 def main():
     cfg = Config()
     cfg.validate()
@@ -25,6 +94,9 @@ def main():
     out = Path("/data/observations.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    db=sqlite3.connect('/data/paper_research.sqlite')
+    db.execute('create table if not exists paper_v1 (ticker text,strategy text,scenario text,side text,qty integer,cost real,fee real,close_ts real,fill_ts real,result text,pnl real,signal_mid real,primary key(ticker,strategy,scenario))')
+    db.commit()
     poll_interval = 30
     retry_delay = 30
     max_retry_delay = 300
@@ -69,6 +141,12 @@ def main():
                     }),
                     flush=True
                 )
+
+            try:
+                paper_cycle(db,client,market,book if market else {})
+            except Exception as e:
+                db.rollback()
+                print(json.dumps({'event':'paper_error','error':type(e).__name__,'detail':str(e)}),flush=True)
 
             if consecutive_errors:
                 print("Connection recovered.", flush=True)
