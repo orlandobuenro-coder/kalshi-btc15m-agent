@@ -31,7 +31,9 @@ def main():
         else:
             book = get_orderbook(client, market["ticker"])
             row = snapshot(market, book)
-            out.open("a", encoding="utf-8").write(json.dumps(row) + "\n")
+            with out.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            print(f"Storage: {out.stat().st_size} bytes saved to {out}", flush=True)
             print(json.dumps({k:v for k,v in row.items() if k != "orderbook"}, indent=2))
         time.sleep(30)
 
