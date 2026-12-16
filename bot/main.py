@@ -143,6 +143,29 @@ def paper_cycle(db, client, market, book):
     print(json.dumps({'event':'kalshi_paper_summary','mode':'demo_local_only','scenarios':[dict(zip(('scenario','attempts','fills','settled_fills','realized_pnl','pending_cost'),r)) for r in report]}),flush=True)
 
 
+
+def trade_report(db):
+    # Read-only reporting; no changes to research state.
+    fields='ticker,strategy,scenario,side,qty,cost,fee,close_ts,fill_ts,result,pnl,signal_mid'
+    for label,condition in [('winner','pnl>0'),('loser','pnl<0')]:
+        row=db.execute(f"select {fields} from paper_v1 where result is not null and qty>0 and {condition} order by close_ts desc, abs(pnl) desc, strategy, scenario limit 1").fetchone()
+        if row:
+            d=dict(zip(fields.split(','),row))
+            d['entry_price']=d['cost']/d['qty']
+            d['payout']=d['qty'] if d['side']==d['result'] else 0
+            d['return_on_cost']=d['pnl']/(d['cost']+d['fee'])
+            d['seconds_remaining']=round(d['close_ts']-d['fill_ts'],1)
+            d['entry_utc']=datetime.fromtimestamp(d['fill_ts'],timezone.utc).isoformat()
+            if d['strategy'].startswith('adaptive_'):
+                _,gen,i=d['strategy'].split('_')
+                pop=db.execute('select population from adaptive_runs where gen=?',(int(gen),)).fetchone()
+                if pop: d['parameters']=dict(zip(('kind','window_seconds','threshold','price_cap'),json.loads(pop[0])[int(i)]))
+            print(json.dumps({'event':'paper_trade_example','mode':'simulation','selection':label,'trade':d}),flush=True)
+    for scenario in ('base','moderate','stress'):
+        rows=db.execute("""select strategy,count(*),sum(case when pnl>0 then 1 else 0 end),sum(pnl),sum(cost+fee),sum(pnl)/sum(cost+fee) from paper_v1 where scenario=? and result is not null and qty>0 group by strategy having count(*)>=10 order by sum(pnl)/sum(cost+fee) desc,strategy limit 5""",(scenario,)).fetchall()
+        print(json.dumps({'event':'paper_leaderboard','mode':'simulation','scenario':scenario,'minimum_settled_fills':10,'ranking':'return_on_cost','leaders':[dict(zip(('strategy','settled_fills','profitable_fills','net_pnl','total_cost','return_on_cost'),r)) for r in rows]}),flush=True)
+
+
 def main():
     cfg = Config()
     cfg.validate()
@@ -165,6 +188,7 @@ def main():
     retry_delay = 30
     max_retry_delay = 300
     consecutive_errors = 0
+    next_report=0
 
     print(f"Storage location: {out}", flush=True)
 
@@ -211,6 +235,13 @@ def main():
             except Exception as e:
                 db.rollback()
                 print(json.dumps({'event':'paper_error','error':type(e).__name__,'detail':str(e)}),flush=True)
+
+            if time.monotonic()>=next_report:
+                try:
+                    trade_report(db)
+                except Exception as e:
+                    print(json.dumps({'event':'report_error','detail':str(e)}),flush=True)
+                next_report=time.monotonic()+300
 
             if consecutive_errors:
                 print("Connection recovered.", flush=True)
