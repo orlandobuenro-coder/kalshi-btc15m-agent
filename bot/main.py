@@ -231,22 +231,23 @@ def trade_report(db):
         print(json.dumps({'event':'paper_leaderboard','mode':'simulation','scenario':scenario,'minimum_settled_fills':10,'ranking':'return_on_cost','leaders':[dict(zip(('strategy','settled_fills','profitable_fills','net_pnl','total_cost','return_on_cost'),r)) for r in rows]}),flush=True)
 
 
-def main():
+def main(source='demo'):
+    production = source == 'production'
     cfg = Config()
     cfg.validate()
 
     print(
-        "Kalshi BTC 15m DEMO observer starting.",
+        f"Kalshi BTC 15m {source} observer starting.",
         flush=True
     )
     print("Trading disabled.", flush=True)
 
-    client = KalshiDemoClient(cfg)
+    client = ProductionPublicClient() if production else KalshiDemoClient(cfg)
 
-    out = Path("/data/observations.jsonl")
+    out = Path("/data/production_observations.jsonl" if production else "/data/observations.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    db=sqlite3.connect('/data/paper_research.sqlite')
+    db=sqlite3.connect('/data/production_paper_research.sqlite' if production else '/data/paper_research.sqlite')
     db.execute('create table if not exists paper_v1 (ticker text,strategy text,scenario text,side text,qty integer,cost real,fee real,close_ts real,fill_ts real,result text,pnl real,signal_mid real,primary key(ticker,strategy,scenario))')
     db.commit()
     poll_interval = 30
@@ -345,5 +346,37 @@ def main():
             raise
 
 
+class ProductionPublicClient:
+    def get(self,path,params=None,authenticated=False):
+        import re
+        if authenticated or not re.fullmatch(r'/markets(?:/KXBTC15M-[A-Za-z0-9-]+(?:/orderbook)?)?',path):
+            raise ValueError('Public market reads only')
+        with httpx.Client(timeout=15,follow_redirects=False) as client:
+            response=client.get('https://external-api.kalshi.com/trade-api/v2'+path,params=params)
+            response.raise_for_status()
+            return response.json()
+
 if __name__ == "__main__":
+    import threading, builtins
+    original_print=builtins.print
+    def tagged_print(*args,**kwargs):
+        if threading.current_thread().name=='production':
+            if len(args)==1 and isinstance(args[0],str):
+                try:
+                    d=json.loads(args[0])
+                    if isinstance(d,dict):
+                        d['data_source']='production'
+                        if d.get('mode')=='demo_local_only': d['mode']='production_paper_only'
+                        return original_print(json.dumps(d),**kwargs)
+                except ValueError: pass
+            return original_print('[production]',*args,**kwargs)
+        return original_print(*args,**kwargs)
+    builtins.print=tagged_print
+    def production_worker():
+        while True:
+            try: main('production')
+            except Exception as e:
+                print(json.dumps({'event':'production_worker_error','detail':str(e)}),flush=True)
+            time.sleep(60)
+    threading.Thread(target=production_worker,name='production',daemon=True).start()
     main()
