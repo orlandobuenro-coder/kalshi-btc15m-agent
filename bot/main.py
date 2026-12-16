@@ -144,6 +144,71 @@ def paper_cycle(db, client, market, book):
 
 
 
+
+def exit_research(db, client, market, book):
+    # Independent matched-entry cohorts; never place orders or alter baseline.
+    db.execute("""create table if not exists exit_v1 (
+        ticker text,strategy text,scenario text,policy text,side text,
+        entry real,fee real,peak real,trigger real,reason text,
+        exit_price real,exit_fee real,pnl real,baseline real,
+        primary key(ticker,strategy,scenario,policy))""")
+    db.commit()
+    policies={'stop20':(.20,None,None,None),'stop40':(.40,None,None,None),
+              'profit20':(None,.20,None,None),'profit50':(None,.50,None,None),
+              'bracket':(.30,.30,None,None),'trail20':(None,None,.20,None),
+              'time60':(None,None,None,60)}
+    now=time.time()
+    # Only enroll still-open entries observed after this experiment starts.
+    db.execute('create table if not exists exit_meta (start real)')
+    if not db.execute('select 1 from exit_meta').fetchone():
+        db.execute('insert into exit_meta values (?)',(now,))
+    start=db.execute('select start from exit_meta').fetchone()[0]
+    with db:
+        for ticker,strategy,scenario,side,cost,fee in db.execute(
+            'select ticker,strategy,scenario,side,cost,fee from paper_v1 where qty=1 and result is null and fill_ts>=? and close_ts>?',(start,now)).fetchall():
+            for policy in policies:
+                db.execute('insert or ignore into exit_v1 values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (ticker,strategy,scenario,policy,side,cost,fee,cost,None,None,None,None,None,None))
+        db.execute("""update exit_v1 set baseline=(select p.pnl from paper_v1 p where p.ticker=exit_v1.ticker and p.strategy=exit_v1.strategy and p.scenario=exit_v1.scenario)
+            where baseline is null""")
+        db.execute("update exit_v1 set pnl=baseline,reason='settlement' where pnl is null and baseline is not null")
+    if market:
+        ticker=market['ticker']; close=parse_time(market.get('close_time'))
+        if close and now<close.timestamp():
+            def bids(b,side):
+                return sorted(((1-p,q) for p,q in levels(b,'no' if side=='yes' else 'yes')),reverse=True)
+            friction={'base':(0,.25),'moderate':(.01,.10),'stress':(.03,.05)}
+            with db:
+                for strategy,scenario,policy,side,entry,fee,peak,trigger in db.execute(
+                    'select strategy,scenario,policy,side,entry,fee,peak,trigger from exit_v1 where ticker=? and pnl is null',(ticker,)).fetchall():
+                    ladder=bids(book,side)
+                    if not ladder: continue
+                    slip,depth=friction[scenario]
+                    price=next((p-slip for p,q in ladder if p>slip and q*depth>=1),None)
+                    if price is None: continue
+                    peak=max(peak,price)
+                    db.execute('update exit_v1 set peak=? where ticker=? and strategy=? and scenario=? and policy=?',(peak,ticker,strategy,scenario,policy))
+                    stop,profit,trail,seconds=policies[policy]
+                    sellfee=math.ceil(.07*price*(1-price)*100)/100
+                    ret=(price-sellfee-entry-fee)/(entry+fee)
+                    reason=('stop' if stop is not None and ret<=-stop else
+                            'profit' if profit is not None and ret>=profit else
+                            'trail' if trail is not None and peak>entry and price<=peak*(1-trail) else
+                            'time' if seconds is not None and close.timestamp()-now<=seconds else None)
+                    if trigger is None and reason:
+                        db.execute('update exit_v1 set trigger=?,reason=? where ticker=? and strategy=? and scenario=? and policy=?',(now,reason,ticker,strategy,scenario,policy))
+                    elif trigger is not None and now-trigger>=5:
+                        # Later observed book, not the trigger quote. Profit exits require target again.
+                        if policy.startswith('profit') and ret<profit: continue
+                        db.execute('update exit_v1 set exit_price=?,exit_fee=?,pnl=? where ticker=? and strategy=? and scenario=? and policy=?',
+                            (price,sellfee,price-sellfee-entry-fee,ticker,strategy,scenario,policy))
+    report=db.execute("""select scenario,policy,count(*),sum(case when exit_price is not null then 1 else 0 end),
+        sum(case when baseline is not null then pnl else 0 end),sum(baseline),
+        sum(case when baseline is not null then 1 else 0 end)
+        from exit_v1 group by scenario,policy""").fetchall()
+    print(json.dumps({'event':'exit_research','mode':'simulation','cohorts':[dict(zip(('scenario','policy','entries','early_exits','matched_pnl','hold_pnl','matched_settled'),r)) for r in report]}),flush=True)
+
+
 def trade_report(db):
     # Read-only reporting; no changes to research state.
     fields='ticker,strategy,scenario,side,qty,cost,fee,close_ts,fill_ts,result,pnl,signal_mid'
@@ -232,6 +297,7 @@ def main():
 
             try:
                 paper_cycle(db,client,market,book if market else {})
+                exit_research(db,client,market,book if market else {})
             except Exception as e:
                 db.rollback()
                 print(json.dumps({'event':'paper_error','error':type(e).__name__,'detail':str(e)}),flush=True)
